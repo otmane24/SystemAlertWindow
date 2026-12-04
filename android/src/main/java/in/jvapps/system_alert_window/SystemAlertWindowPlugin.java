@@ -97,13 +97,16 @@ public class SystemAlertWindowPlugin implements FlutterPlugin, ActivityAware,Bas
         LogUtils.getInstance().d(TAG, "Initializing on attached to activity");
         if (methodCallHandler != null) {
             methodCallHandler.setActivity(activityPluginBinding.getActivity());
-            FlutterEngineGroup enn = new FlutterEngineGroup(context);
-            DartExecutor.DartEntrypoint dEntry = new DartExecutor.DartEntrypoint(
-                    FlutterInjector.instance().flutterLoader().findAppBundlePath(),
-                    "overlayMain");
-            FlutterEngine engine = enn.createAndRunEngine(context, dEntry);
-            FlutterEngineCache.getInstance().put(Constants.FLUTTER_CACHE_ENGINE, engine);
-
+            if (FlutterEngineCache.getInstance().get(Constants.FLUTTER_CACHE_ENGINE) == null) {
+                FlutterEngineGroup enn = new FlutterEngineGroup(context);
+                DartExecutor.DartEntrypoint dEntry = new DartExecutor.DartEntrypoint(
+                        FlutterInjector.instance().flutterLoader().findAppBundlePath(),
+                        "overlayMain");
+                FlutterEngine engine = enn.createAndRunEngine(context, dEntry);
+                FlutterEngineCache.getInstance().put(Constants.FLUTTER_CACHE_ENGINE, engine);
+            } else {
+                LogUtils.getInstance().d(TAG, "Reusing the cached overlay engine");
+            }
         }
         this.pluginBinding = activityPluginBinding;
         registerListeners();
@@ -130,10 +133,14 @@ public class SystemAlertWindowPlugin implements FlutterPlugin, ActivityAware,Bas
 
     @Override
     public void onMessage(@Nullable Object message, @NonNull BasicMessageChannel.Reply reply) {
-        BasicMessageChannel overlayMessageChannel = new BasicMessageChannel(
-                FlutterEngineCache.getInstance().get(Constants.FLUTTER_CACHE_ENGINE)
-                        .getDartExecutor(),
-                Constants.MESSAGE_CHANNEL, JSONMessageCodec.INSTANCE);
+        FlutterEngine engine = FlutterEngineCache.getInstance().get(Constants.FLUTTER_CACHE_ENGINE);
+        if (engine == null) {
+            LogUtils.getInstance().e(TAG, "Dropping message, the overlay engine is not available");
+            reply.reply(null);
+            return;
+        }
+        BasicMessageChannel<Object> overlayMessageChannel = new BasicMessageChannel<>(
+                engine.getDartExecutor(), Constants.MESSAGE_CHANNEL, JSONMessageCodec.INSTANCE);
         overlayMessageChannel.send(message, reply);
     }
 }

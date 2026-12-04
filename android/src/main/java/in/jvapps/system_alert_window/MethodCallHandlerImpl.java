@@ -177,7 +177,7 @@ public class MethodCallHandlerImpl implements MethodChannel.MethodCallHandler, P
                     if (checkPermission(!isBubbleMode(prefMode))) {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isBubbleMode(prefMode)) {
                             NotificationHelper.getInstance(mContext).dismissNotification();
-                        } else {
+                        } else if (WindowServiceNew.isRunning) {
                             final Intent i = new Intent(mContext, WindowServiceNew.class);
                             i.putExtra(INTENT_EXTRA_IS_CLOSE_WINDOW, true);
                             //WindowService.dequeueWork(mContext, i);

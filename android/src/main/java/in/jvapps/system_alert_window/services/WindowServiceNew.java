@@ -25,7 +25,6 @@ import androidx.core.app.NotificationCompat;
 import androidx.core.view.ViewCompat;
 
 import java.util.HashMap;
-import java.util.Objects;
 
 import in.jvapps.system_alert_window.R;
 import in.jvapps.system_alert_window.SystemAlertWindowPlugin;
@@ -34,10 +33,14 @@ import in.jvapps.system_alert_window.utils.Constants;
 import in.jvapps.system_alert_window.utils.ContextHolder;
 import in.jvapps.system_alert_window.utils.LogUtils;
 import in.jvapps.system_alert_window.utils.NumberUtils;
+import io.flutter.FlutterInjector;
 import io.flutter.embedding.android.FlutterTextureView;
 import io.flutter.embedding.android.FlutterView;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.embedding.engine.FlutterEngineCache;
+import io.flutter.embedding.engine.FlutterEngineGroup;
+import io.flutter.embedding.engine.dart.DartExecutor;
+import io.flutter.embedding.engine.loader.FlutterLoader;
 import io.flutter.plugin.common.BasicMessageChannel;
 import io.flutter.plugin.common.JSONMessageCodec;
 import io.flutter.plugin.common.MethodChannel;
@@ -63,12 +66,25 @@ public class WindowServiceNew extends Service implements View.OnTouchListener {
 
     private float offsetY;
     private boolean moving;
-    private BasicMessageChannel<Object> overlayMessageChannel = new BasicMessageChannel(FlutterEngineCache.getInstance().get(Constants.FLUTTER_CACHE_ENGINE).getDartExecutor(), Constants.MESSAGE_CHANNEL, JSONMessageCodec.INSTANCE);
+    private BasicMessageChannel<Object> overlayMessageChannel;
+    private FlutterEngine overlayMessageChannelEngine;
 
-    @SuppressLint("UnspecifiedImmutableFlag")
+    /** True while the service exists, so a close request never creates it just to stop it. */
+    public static volatile boolean isRunning = false;
+
     @Override
     public void onCreate() {
+        isRunning = true;
         createNotificationChannel();
+    }
+
+    /**
+     * Called once the overlay is visible: Android 12+ refuses a foreground service started from the
+     * background, and the "visible overlay window" exemption (required on Android 15) only applies then.
+     * If the system still refuses, the overlay keeps running as a plain service instead of crashing.
+     */
+    @SuppressLint("UnspecifiedImmutableFlag")
+    private void promoteToForeground() {
         Intent notificationIntent = new Intent(this, SystemAlertWindowPlugin.class);
         PendingIntent pendingIntent;
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
@@ -82,10 +98,15 @@ public class WindowServiceNew extends Service implements View.OnTouchListener {
                 .setSmallIcon(R.drawable.ic_desktop_windows_black_24dp)
                 .setContentIntent(pendingIntent)
                 .build();
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, notification, FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        } else {
-            startForeground(NOTIFICATION_ID, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIFICATION_ID, notification, FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+        } catch (Exception ex) {
+            // ForegroundServiceStartNotAllowedException (API 31+) or SecurityException (API 34+).
+            LogUtils.getInstance().e(TAG, "Could not start the overlay service in foreground. " + ex);
         }
     }
 
@@ -171,25 +192,70 @@ public class WindowServiceNew extends Service implements View.OnTouchListener {
         return params;
     }
 
+    @Nullable
+    private FlutterEngine getOrCreateOverlayEngine() {
+        FlutterEngine engine = FlutterEngineCache.getInstance().get(Constants.FLUTTER_CACHE_ENGINE);
+        if (engine != null) {
+            return engine;
+        }
+        try {
+            LogUtils.getInstance().d(TAG, "No cached overlay engine, creating one");
+            Context applicationContext = getApplicationContext();
+            FlutterLoader flutterLoader = FlutterInjector.instance().flutterLoader();
+            if (!flutterLoader.initialized()) {
+                flutterLoader.startInitialization(applicationContext);
+            }
+            flutterLoader.ensureInitializationComplete(applicationContext, null);
+            FlutterEngineGroup engineGroup = new FlutterEngineGroup(applicationContext);
+            DartExecutor.DartEntrypoint dartEntrypoint = new DartExecutor.DartEntrypoint(
+                    flutterLoader.findAppBundlePath(),
+                    "overlayMain");
+            engine = engineGroup.createAndRunEngine(applicationContext, dartEntrypoint);
+            FlutterEngineCache.getInstance().put(Constants.FLUTTER_CACHE_ENGINE, engine);
+            return engine;
+        } catch (Exception ex) {
+            LogUtils.getInstance().e(TAG, "Failed to create the overlay flutter engine. " + ex);
+            return null;
+        }
+    }
+
+    private void setUpOverlayMessageChannel(FlutterEngine engine) {
+        if (overlayMessageChannel == null || overlayMessageChannelEngine != engine) {
+            overlayMessageChannel = new BasicMessageChannel<>(engine.getDartExecutor(), Constants.MESSAGE_CHANNEL, JSONMessageCodec.INSTANCE);
+            overlayMessageChannelEngine = engine;
+        }
+        overlayMessageChannel.setMessageHandler((message, reply) -> {
+            if (Commons.messenger != null) {
+                Commons.messenger.send(message);
+            } else {
+                LogUtils.getInstance().e(TAG, "Dropping overlay message, the main messenger is not available");
+            }
+        });
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private void createWindow(HashMap<String, Object> paramsMap) {
         closeWindow(false);
         setWindowManager();
         setWindowLayoutFromMap(paramsMap);
         WindowManager.LayoutParams params = getLayoutParams();
-        FlutterEngine engine = FlutterEngineCache.getInstance().get(Constants.FLUTTER_CACHE_ENGINE);
-        assert engine != null;
+        FlutterEngine engine = getOrCreateOverlayEngine();
+        if (engine == null) {
+            LogUtils.getInstance().e(TAG, "Not showing the overlay window, no flutter engine is available");
+            return;
+        }
         engine.getLifecycleChannel().appIsResumed();
         flutterView = new FlutterView(getApplicationContext(), new FlutterTextureView(getApplicationContext()));
-        flutterView.attachToFlutterEngine(Objects.requireNonNull(FlutterEngineCache.getInstance().get(Constants.FLUTTER_CACHE_ENGINE)));
+        flutterView.attachToFlutterEngine(engine);
         flutterView.setFitsSystemWindows(true);
         flutterView.setFocusable(true);
         flutterView.setFocusableInTouchMode(true);
         flutterView.setBackgroundColor(Color.TRANSPARENT);
-        overlayMessageChannel.setMessageHandler((message, reply) -> Commons.messenger.send(message));
+        setUpOverlayMessageChannel(engine);
         flutterView.setOnTouchListener(this);
         try {
             windowManager.addView(flutterView, params);
+            promoteToForeground();
         } catch (Exception ex) {
             LogUtils.getInstance().e(TAG, ex.toString());
             retryCreateWindow(paramsMap);
@@ -204,17 +270,21 @@ public class WindowServiceNew extends Service implements View.OnTouchListener {
             setWindowManager();
             setWindowLayoutFromMap(paramsMap);
             WindowManager.LayoutParams params = getLayoutParams();
-            FlutterEngine engine = FlutterEngineCache.getInstance().get(Constants.FLUTTER_CACHE_ENGINE);
-            assert engine != null;
+            FlutterEngine engine = getOrCreateOverlayEngine();
+            if (engine == null) {
+                LogUtils.getInstance().e(TAG, "Not retrying the overlay window, no flutter engine is available");
+                return;
+            }
             engine.getLifecycleChannel().appIsResumed();
             flutterView = new FlutterView(getApplicationContext(), new FlutterTextureView(getApplicationContext()));
-            flutterView.attachToFlutterEngine(Objects.requireNonNull(FlutterEngineCache.getInstance().get(Constants.FLUTTER_CACHE_ENGINE)));
+            flutterView.attachToFlutterEngine(engine);
             flutterView.setFitsSystemWindows(true);
             flutterView.setFocusable(true);
             flutterView.setFocusableInTouchMode(true);
             flutterView.setBackgroundColor(Color.TRANSPARENT);
             flutterView.setOnTouchListener(this);
             windowManager.addView(flutterView, params);
+            promoteToForeground();
         } catch (Exception ex) {
             LogUtils.getInstance().e(TAG, ex.toString());
         }
@@ -281,6 +351,7 @@ public class WindowServiceNew extends Service implements View.OnTouchListener {
 
     @Override
     public void onDestroy() {
+        isRunning = false;
         closeWindow(false);
         LogUtils.getInstance().d(TAG, "Destroying the overlay window service");
         NotificationManager notificationManager = (NotificationManager) getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
